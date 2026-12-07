@@ -48,7 +48,7 @@ jobs:
             } > keystore/signing.properties
           fi
 
-      - name: Test and assemble release APK
+      - name: Run parity unit tests and assemble per-ABI release APKs
         env:
           SSX_VERSION_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
           SSX_VERSION_CODE: ${{ github.run_number }}
@@ -58,17 +58,21 @@ jobs:
             export SSX_VERSION_NAME="${SSX_VERSION_NAME#v}"
             echo "SSX_VERSION_NAME=$SSX_VERSION_NAME" >> "$GITHUB_ENV"
           fi
-          ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleRelease
-
-      - name: Collect APK
-        run: |
+          VER="${SSX_VERSION_NAME:-dev}"
+          ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest
           mkdir -p dist
-          APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n1)
-          cp "$APK_SRC" "dist/SponsorSkipperX-${SSX_VERSION_NAME:-dev}-arm64-v8a.apk"
+          for ABI in arm64-v8a armeabi-v7a x86_64; do
+            echo "::group::Assemble release APK for $ABI"
+            ./gradlew --no-daemon --stacktrace -PssxAbis="$ABI" :app:assembleRelease
+            APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n1)
+            cp "$APK_SRC" "dist/SponsorSkipperX-${VER}-${ABI}.apk"
+            echo "::endgroup::"
+          done
+          ls -lh dist/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: apk
+          name: apks
           path: dist/*.apk
           if-no-files-found: error
           retention-days: 30
@@ -82,7 +86,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: apk
+          name: apks
           path: dist
 
       - uses: softprops/action-gh-release@v2

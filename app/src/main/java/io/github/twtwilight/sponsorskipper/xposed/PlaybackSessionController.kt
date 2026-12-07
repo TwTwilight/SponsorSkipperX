@@ -2,7 +2,6 @@ package io.github.twtwilight.sponsorskipper.xposed
 
 import android.app.Activity
 import android.content.Context
-import android.graphics.Canvas
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -200,14 +199,20 @@ object PlaybackSessionController {
         currentActivityRef = WeakReference(activity)
     }
 
-    fun onProgressBarDraw(progressBar: ProgressBar, canvas: Canvas) {
+    fun onProgressBarBeforeDraw(progressBar: ProgressBar) {
         trackedSeekBars.add(progressBar)
+        SponsorTimelineOverlayView.ensureAttached(progressBar) { pb ->
+            getTimelineDrawState(pb)
+        }
+    }
+
+    fun getTimelineDrawState(progressBar: ProgressBar): SponsorTimelineOverlayView.TimelineDrawState? {
         val segs = currentSegments
         var scanned = scannedRanges
         var dur = currentDurationSec
         val pbMax = progressBar.max
 
-        if (dur <= 0.0 && pbMax > 5_000 && (segs.isNotEmpty() || completedVideoKey.isNotEmpty())) {
+        if (dur <= 0.0 && pbMax > 15_000 && (segs.isNotEmpty() || completedVideoKey.isNotEmpty())) {
             dur = pbMax / 1000.0
             currentDurationSec = dur
             if (scanned.isEmpty() && completedVideoKey == currentVideoKey) {
@@ -215,17 +220,16 @@ object PlaybackSessionController {
                 scannedRanges = scanned
             }
         }
-        if (dur <= 0.0 || (segs.isEmpty() && scanned.isEmpty())) return
+        if (dur <= 0.0 || (segs.isEmpty() && scanned.isEmpty())) return null
 
-        if (pbMax > 5_000) {
+        // Only cross-check max-as-ms when pbMax > 15_000 (so fixed 1000/10000 progress scales aren't rejected)
+        if (pbMax > 15_000) {
             val pbDurSec = pbMax / 1000.0
-            val tolerance = max(5.0, dur * 0.06)
-            if (abs(pbDurSec - dur) > tolerance) return
+            val tolerance = max(6.0, dur * 0.08)
+            if (abs(pbDurSec - dur) > tolerance) return null
         }
 
-        SponsorTimelineOverlayView.drawOnProgressBarCanvas(
-            progressBar = progressBar,
-            canvas = canvas,
+        return SponsorTimelineOverlayView.TimelineDrawState(
             durationSec = dur,
             segments = segs,
             scannedRanges = scanned,
@@ -237,7 +241,10 @@ object PlaybackSessionController {
         mainHandler.post {
             synchronized(trackedSeekBars) {
                 for (sb in trackedSeekBars) {
-                    runCatching { sb.postInvalidate() }
+                    runCatching {
+                        sb.progressDrawable?.invalidateSelf()
+                        sb.invalidate()
+                    }
                 }
             }
         }
@@ -371,6 +378,7 @@ object PlaybackSessionController {
                             context = ctx,
                             audioFile = tmpFile,
                             settings = settings,
+                            durationHintSec = effectiveDurHint,
                             cancelFlag = cancelFlag,
                             onBatchUpdate = { batchScanned, batchSegments, batchDur ->
                                 synchronized(sessionLock) {

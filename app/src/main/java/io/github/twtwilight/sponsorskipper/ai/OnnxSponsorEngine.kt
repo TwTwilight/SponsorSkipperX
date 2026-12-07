@@ -25,6 +25,7 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * On-device Pure-Audio AI Sponsor Detection Engine using ONNX Runtime Android.
@@ -190,14 +191,15 @@ class OnnxSponsorEngine private constructor() {
     }
 
     /**
-     * End-to-end analysis from a local audio file (`.m4s` / `.m4a` / `.mp4` / `.opus` / `.wav`).
-     * Supports immediate cooperative cancellation via `cancelFlag` and progressive streaming
-     * batch callbacks (`onBatchUpdate`) matching the PC browser extension's SeekBar growth.
+     * End-to-end streaming analysis from a local audio file (`.m4s` / `.m4a` / `.mp4` / `.opus` / `.wav`).
+     * Decodes and encodes incrementally in 30s chunks (+ 2s overlap) so `onBatchUpdate` fires live
+     * across the SeekBar within ~1s of video open instead of waiting for full-file MediaCodec decode.
      */
     suspend fun analyzeAudioFile(
         context: Context,
         audioFile: File,
         settings: ExtensionSettings,
+        durationHintSec: Double = 0.0,
         onProgress: ((ProgressUpdate) -> Unit)? = null,
         cancelFlag: AtomicBoolean? = null,
         onBatchUpdate: ((scannedRanges: List<TimeRange>, segments: List<SponsorSegment>, durationSec: Double) -> Unit)? = null,
@@ -209,21 +211,335 @@ class OnnxSponsorEngine private constructor() {
         ensureLoadedLocked(context, settings.useNnapi)
         if (cancelFlag?.get() == true) throw CancellationException("Scan cancelled after model load")
 
-        onProgress?.invoke(ProgressUpdate("decoding_audio", 12, "MediaCodec 硬件解码音频至 16kHz Mono…"))
-        val tDec0 = SystemClock.elapsedRealtime()
-        val decoded = AudioDecoder.decodeFileToMono16k(audioFile, cancelFlag = cancelFlag)
-        val decodeMs = SystemClock.elapsedRealtime() - tDec0
-        if (cancelFlag?.get() == true) throw CancellationException("Scan cancelled after decode")
+        onProgress?.invoke(ProgressUpdate("decoding_audio", 10, "流式解码与 SenseVoice 推理中…"))
 
-        analyzePcmLocked(
-            pcm16k = decoded.pcm16k,
-            totalDurationSec = decoded.durationSec,
-            settings = settings,
-            decodeMs = decodeMs,
-            tTotalStart = tTotal0,
-            onProgress = onProgress,
+        val env = ortEnv!!
+        val encSess = encoderSession!!
+        val hSess = headSession!!
+        val cmvn = cmvnStats!!
+        val encOutName = if ("encoder_out" in encSess.outputNames) "encoder_out" else encSess.outputNames.first()
+
+        var estDurationSec = max(0.0, durationHintSec)
+        var capBins = max(256, ceil(max(estDurationSec, 60.0) * SponsorDecoder.SPONSOR_V2_HZ).toInt() + 16)
+        var feats4Hz = FloatArray(capBins * SponsorDecoder.SENSEVOICE_HIDDEN_DIM)
+        var featCounts = FloatArray(capBins)
+        var acoustic4Hz = FloatArray(capBins * KaldiFbank.ACOUSTIC_FEAT_DIM)
+        var acousticCounts = FloatArray(capBins)
+
+        fun ensureGridCapacity(minBins: Int) {
+            if (minBins <= capBins) return
+            val nextCap = max(minBins + 64, capBins + (capBins ushr 1))
+            feats4Hz = feats4Hz.copyOf(nextCap * SponsorDecoder.SENSEVOICE_HIDDEN_DIM)
+            featCounts = featCounts.copyOf(nextCap)
+            acoustic4Hz = acoustic4Hz.copyOf(nextCap * KaldiFbank.ACOUSTIC_FEAT_DIM)
+            acousticCounts = acousticCounts.copyOf(nextCap)
+            capBins = nextCap
+        }
+
+        // Sliding 16 kHz PCM window: keeps peak RAM under ~3 MB even on multi-hour videos
+        var pcmBuf = FloatArray(KaldiFbank.SAMPLE_RATE * 45)
+        var pcmBaseSample = 0L
+        var pcmLen = 0
+
+        fun appendPcm(samples: FloatArray, count: Int) {
+            if (pcmLen + count > pcmBuf.size) {
+                val nextCap = max(pcmBuf.size + (pcmBuf.size ushr 1), pcmLen + count + KaldiFbank.SAMPLE_RATE * 8)
+                pcmBuf = pcmBuf.copyOf(nextCap)
+            }
+            System.arraycopy(samples, 0, pcmBuf, pcmLen, count)
+            pcmLen += count
+        }
+
+        fun dropPcmBefore(keepFromSample: Long) {
+            val drop = (keepFromSample - pcmBaseSample).toInt()
+            if (drop <= 0) return
+            if (drop >= pcmLen) {
+                pcmBaseSample += pcmLen
+                pcmLen = 0
+                return
+            }
+            System.arraycopy(pcmBuf, drop, pcmBuf, 0, pcmLen - drop)
+            pcmBaseSample += drop
+            pcmLen -= drop
+        }
+
+        var fbankMs = 0L
+        var encoderMs = 0L
+        var headMs = 0L
+        var numChunks = 0
+        var nextKeepStartSec = 0.0
+        var streamingSegments: List<SponsorSegment> = emptyList()
+
+        fun encodeOneSubChunk(
+            subWav: FloatArray,
+            padStartSec: Double,
+            keepStartSec: Double,
+            keepEndSec: Double,
+            emitBatchUpdate: Boolean,
+        ) {
+            if (cancelFlag?.get() == true) throw CancellationException("Scan cancelled at chunk $numChunks")
+            val neededBins = max(1, ceil(keepEndSec * SponsorDecoder.SPONSOR_V2_HZ).toInt())
+            ensureGridCapacity(neededBins)
+
+            val tf0 = SystemClock.elapsedRealtime()
+            val fe = KaldiFbank.extractSenseVoiceFrontendWithFbank(subWav, cmvn)
+            if (fe.numFrames <= 0) {
+                fbankMs += SystemClock.elapsedRealtime() - tf0
+                return
+            }
+            KaldiFbank.computeAcousticBoundaryFeaturesSlice(
+                wavChunk = subWav,
+                fbankChunk = fe.fbankData,
+                numFbankFrames = fe.numFbankFrames,
+                chunkStartSec = padStartSec,
+                keepStartSec = keepStartSec,
+                keepEndSec = keepEndSec,
+                outAcoustic = acoustic4Hz,
+                outCounts = acousticCounts,
+                totalBins = capBins,
+                stepSec = SponsorDecoder.SPONSOR_V2_STEP_SEC,
+                binOffset = 0,
+            )
+            fbankMs += SystemClock.elapsedRealtime() - tf0
+            if (cancelFlag?.get() == true) throw CancellationException("Scan cancelled before encoder")
+
+            val te0 = SystemClock.elapsedRealtime()
+            val speechTensor = OnnxTensor.createTensor(
+                env,
+                FloatBuffer.wrap(fe.feats),
+                longArrayOf(1L, fe.numFrames.toLong(), fe.featDim.toLong()),
+            )
+            val lengthsTensor = OnnxTensor.createTensor(
+                env,
+                IntBuffer.wrap(intArrayOf(fe.numFrames)),
+                longArrayOf(1L),
+            )
+            try {
+                encSess.run(
+                    mapOf(
+                        "speech" to speechTensor,
+                        "speech_lengths" to lengthsTensor,
+                    )
+                ).use { result ->
+                    val outVal = result.get(encOutName).orElse(null) as? OnnxTensor
+                        ?: throw IllegalStateException("SenseVoice encoder returned empty output")
+                    val shape = outVal.info.shape
+                    val outFrames = if (shape.size >= 2) shape[1].toInt() else fe.numFrames
+                    val hiddenDim = if (shape.size >= 3) shape[2].toInt() else SponsorDecoder.SENSEVOICE_HIDDEN_DIM
+                    val encFlat = tensorToFloatArray(outVal)
+
+                    SponsorDecoder.accumulateEncoderOutputToGrid(
+                        encoderOut = encFlat,
+                        numLfrFrames = outFrames,
+                        hiddenDim = hiddenDim,
+                        padStartSec = padStartSec,
+                        keepStartSec = keepStartSec,
+                        keepEndSec = keepEndSec,
+                        outAccum = feats4Hz,
+                        outCounts = featCounts,
+                        totalBins = capBins,
+                        stepSec = SponsorDecoder.SPONSOR_V2_STEP_SEC,
+                        binOffset = 0,
+                    )
+                }
+            } finally {
+                speechTensor.close()
+                lengthsTensor.close()
+            }
+            encoderMs += SystemClock.elapsedRealtime() - te0
+            numChunks++
+
+            if (cancelFlag?.get() == true) throw CancellationException("Scan cancelled after chunk $numChunks")
+
+            val effDur = max(estDurationSec, keepEndSec)
+            val pct = if (effDur > 0.0) {
+                (12 + ((keepEndSec / effDur) * 78.0).roundToInt()).coerceIn(12, 90)
+            } else {
+                50
+            }
+            onProgress?.invoke(
+                ProgressUpdate(
+                    "encoding",
+                    pct,
+                    "SenseVoice 流式推理 #${numChunks} (${keepStartSec.roundToInt()}s–${keepEndSec.roundToInt()}s)",
+                )
+            )
+
+            if (emitBatchUpdate && onBatchUpdate != null && effDur > 0.0) {
+                val coveredEnd = keepEndSec.coerceIn(0.0, effDur)
+                val hasUnfinishedFrontier = coveredEnd < effDur - 5.0
+                val hasEnoughContext = !hasUnfinishedFrontier || coveredEnd >= 120.0
+                val shouldRunPartialHead = hasEnoughContext && (numChunks % 4 == 0)
+                if (shouldRunPartialHead) {
+                    val prefixBins = ceil(coveredEnd * SponsorDecoder.SPONSOR_V2_HZ).toInt().coerceIn(1, capBins)
+                    val thp0 = SystemClock.elapsedRealtime()
+                    val partialFeats = feats4Hz.copyOf(prefixBins * SponsorDecoder.SENSEVOICE_HIDDEN_DIM)
+                    val partialCounts = featCounts.copyOf(prefixBins)
+                    normalizeFeatsInPlace(partialFeats, partialCounts, prefixBins)
+                    SponsorDecoder.forwardBackwardFillRows(partialFeats, partialCounts, prefixBins, SponsorDecoder.SENSEVOICE_HIDDEN_DIM)
+
+                    val partialAcoustic = acoustic4Hz.copyOf(prefixBins * KaldiFbank.ACOUSTIC_FEAT_DIM)
+                    val partialAcCounts = acousticCounts.copyOf(prefixBins)
+                    SponsorDecoder.forwardBackwardFillRows(partialAcoustic, partialAcCounts, prefixBins, KaldiFbank.ACOUSTIC_FEAT_DIM)
+
+                    val rawPartial = runHeadAndDecode(
+                        env = env,
+                        hSess = hSess,
+                        feats4Hz = partialFeats,
+                        acoustic4Hz = partialAcoustic,
+                        numBins4Hz = prefixBins,
+                        effDuration = effDur,
+                        settings = settings,
+                    )
+                    headMs += SystemClock.elapsedRealtime() - thp0
+                    streamingSegments = ScanWindow.stabilizeStreamingSegments(
+                        ScanWindow.StabilizeStreamingOptions(
+                            existing = streamingSegments,
+                            incoming = rawPartial,
+                            islandStart = 0.0,
+                            islandEnd = coveredEnd,
+                            totalDuration = effDur,
+                            isFinalPass = false,
+                        )
+                    )
+                }
+                onBatchUpdate.invoke(listOf(TimeRange(0.0, coveredEnd)), streamingSegments, effDur)
+            }
+        }
+
+        val decodeT0 = SystemClock.elapsedRealtime()
+        var decodeOnlyMs = 0L
+        val stats = AudioDecoder.decodeFileStreaming16k(
+            file = audioFile,
             cancelFlag = cancelFlag,
-            onBatchUpdate = onBatchUpdate,
+            onTrackDuration = { trackDurSec ->
+                if (trackDurSec > estDurationSec) {
+                    estDurationSec = trackDurSec
+                    ensureGridCapacity(ceil(estDurationSec * SponsorDecoder.SPONSOR_V2_HZ).toInt() + 16)
+                }
+            },
+            onPcmBlock = { block, count, decMs ->
+                decodeOnlyMs = decMs
+                appendPcm(block, count)
+                val totalDecodedSamples = pcmBaseSample + pcmLen
+
+                while (true) {
+                    val nextKeepEndSec = nextKeepStartSec + SponsorDecoder.SENSEVOICE_CHUNK_SEC
+                    val minSamplesToCommit = ((nextKeepEndSec + SponsorDecoder.SENSEVOICE_MIN_TAIL_SEC) * KaldiFbank.SAMPLE_RATE).roundToLong()
+                    val padEndSec = nextKeepEndSec + SponsorDecoder.SENSEVOICE_OVERLAP_SEC
+                    val padEndSample = (padEndSec * KaldiFbank.SAMPLE_RATE).roundToLong()
+                    if (totalDecodedSamples < max(minSamplesToCommit, padEndSample)) break
+
+                    val padStartSec = max(0.0, nextKeepStartSec - SponsorDecoder.SENSEVOICE_OVERLAP_SEC)
+                    val padStartSample = max(0L, (padStartSec * KaldiFbank.SAMPLE_RATE).roundToLong())
+                    val localStart = (padStartSample - pcmBaseSample).toInt().coerceAtLeast(0)
+                    val localEnd = (padEndSample - pcmBaseSample).toInt().coerceAtMost(pcmLen)
+                    if (localEnd - localStart >= KaldiFbank.FRAME_LENGTH_SAMPLES) {
+                        val subWav = pcmBuf.copyOfRange(localStart, localEnd)
+                        val actualPadStartSec = (pcmBaseSample + localStart).toDouble() / KaldiFbank.SAMPLE_RATE.toDouble()
+                        encodeOneSubChunk(
+                            subWav = subWav,
+                            padStartSec = actualPadStartSec,
+                            keepStartSec = nextKeepStartSec,
+                            keepEndSec = nextKeepEndSec,
+                            emitBatchUpdate = true,
+                        )
+                    }
+                    nextKeepStartSec = nextKeepEndSec
+                    val keepFrom = max(0L, ((nextKeepStartSec - SponsorDecoder.SENSEVOICE_OVERLAP_SEC - 1.0) * KaldiFbank.SAMPLE_RATE).roundToLong())
+                    dropPcmBefore(keepFrom)
+                }
+            },
+        )
+        val decodeMs = if (decodeOnlyMs > 0L) decodeOnlyMs else (SystemClock.elapsedRealtime() - decodeT0 - fbankMs - encoderMs - headMs).coerceAtLeast(0L)
+        if (cancelFlag?.get() == true) throw CancellationException("Scan cancelled after streaming decode")
+
+        val audioDurSec = stats.durationSec
+        val effDuration = max(estDurationSec, audioDurSec)
+        if (stats.totalSamples < KaldiFbank.FRAME_LENGTH_SAMPLES || audioDurSec < 0.25) {
+            return InferenceReport(
+                segments = emptyList(),
+                durationSec = effDuration,
+                numChunks = numChunks,
+                decodeMs = decodeMs,
+                fbankMs = fbankMs,
+                encoderMs = encoderMs,
+                headMs = headMs,
+                totalMs = SystemClock.elapsedRealtime() - tTotal0,
+                backend = activeBackend,
+                headArch = if (headIsV2) "v2-4Hz" else "v1-1Hz",
+                modelSource = loadedModelSource,
+            )
+        }
+
+        // Encode remaining tail chunks using exact SponsorDecoder plan (handles minTailSec=6.0 absorb)
+        val tailChunks = SponsorDecoder.buildOverlappingSubChunkPlan(
+            totalSamples = pcmLen,
+            sampleRate = KaldiFbank.SAMPLE_RATE,
+            decodeStartSec = pcmBaseSample.toDouble() / KaldiFbank.SAMPLE_RATE.toDouble(),
+            keepStartSec = nextKeepStartSec,
+            keepEndSec = audioDurSec,
+        )
+        for ((tIdx, chunk) in tailChunks.withIndex()) {
+            val subWav = pcmBuf.copyOfRange(chunk.padStartSample, chunk.padEndSample)
+            encodeOneSubChunk(
+                subWav = subWav,
+                padStartSec = chunk.padStartSec,
+                keepStartSec = chunk.keepStartSec,
+                keepEndSec = chunk.keepEndSec,
+                emitBatchUpdate = tIdx < tailChunks.lastIndex,
+            )
+        }
+
+        if (cancelFlag?.get() == true) throw CancellationException("Scan cancelled before final head")
+
+        val totalBins4Hz = max(1, ceil(audioDurSec * SponsorDecoder.SPONSOR_V2_HZ).toInt())
+        ensureGridCapacity(totalBins4Hz)
+        val finalFeats = if (feats4Hz.size == totalBins4Hz * SponsorDecoder.SENSEVOICE_HIDDEN_DIM) {
+            feats4Hz
+        } else {
+            feats4Hz.copyOf(totalBins4Hz * SponsorDecoder.SENSEVOICE_HIDDEN_DIM)
+        }
+        val finalCounts = if (featCounts.size == totalBins4Hz) featCounts else featCounts.copyOf(totalBins4Hz)
+        val finalAcoustic = if (acoustic4Hz.size == totalBins4Hz * KaldiFbank.ACOUSTIC_FEAT_DIM) {
+            acoustic4Hz
+        } else {
+            acoustic4Hz.copyOf(totalBins4Hz * KaldiFbank.ACOUSTIC_FEAT_DIM)
+        }
+        val finalAcCounts = if (acousticCounts.size == totalBins4Hz) acousticCounts else acousticCounts.copyOf(totalBins4Hz)
+
+        normalizeFeatsInPlace(finalFeats, finalCounts, totalBins4Hz)
+        SponsorDecoder.forwardBackwardFillRows(finalFeats, finalCounts, totalBins4Hz, SponsorDecoder.SENSEVOICE_HIDDEN_DIM)
+        SponsorDecoder.forwardBackwardFillRows(finalAcoustic, finalAcCounts, totalBins4Hz, KaldiFbank.ACOUSTIC_FEAT_DIM)
+
+        onProgress?.invoke(ProgressUpdate("predicting_head", 92, "SponsorNet 分类与边界精修…"))
+        val th0 = SystemClock.elapsedRealtime()
+        val segments = runHeadAndDecode(
+            env = env,
+            hSess = hSess,
+            feats4Hz = finalFeats,
+            acoustic4Hz = finalAcoustic,
+            numBins4Hz = totalBins4Hz,
+            effDuration = effDuration,
+            settings = settings,
+        )
+        headMs += SystemClock.elapsedRealtime() - th0
+        val totalMs = SystemClock.elapsedRealtime() - tTotal0
+
+        onProgress?.invoke(ProgressUpdate("ready", 100, "分析完成（检出 ${segments.size} 段，耗时 ${totalMs}ms）"))
+
+        return InferenceReport(
+            segments = segments,
+            durationSec = effDuration,
+            numChunks = numChunks,
+            decodeMs = decodeMs,
+            fbankMs = fbankMs,
+            encoderMs = encoderMs,
+            headMs = headMs,
+            totalMs = totalMs,
+            backend = activeBackend,
+            headArch = if (headIsV2) "v2-4Hz" else "v1-1Hz",
+            modelSource = loadedModelSource,
         )
     }
 

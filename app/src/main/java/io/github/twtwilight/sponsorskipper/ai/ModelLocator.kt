@@ -214,8 +214,29 @@ object ModelLocator {
         val baseName = assetPath.substringAfterLast("/")
         val list = context.assets.list(assetDir) ?: return null
         if (baseName !in list) return null
-        val assetLen = runCatching { context.assets.openFd(assetPath).use { it.length } }.getOrDefault(-1L)
-        if (destFile.isFile && destFile.length() > 0L && (assetLen <= 0L || destFile.length() == assetLen)) {
+
+        // Resolve exact uncompressed length (works for both STORED and DEFLATE-compressed APK assets)
+        var expectedLen = runCatching { context.assets.openFd(assetPath).use { it.length } }.getOrDefault(-1L)
+        var expectedStamp = ""
+        if (expectedLen <= 0L) {
+            val apkPath = context.applicationInfo?.sourceDir
+            if (!apkPath.isNullOrBlank()) {
+                runCatching {
+                    ZipFile(apkPath).use { zip ->
+                        val entry = zip.getEntry("assets/$assetPath")
+                        if (entry != null && entry.size > 0L) {
+                            expectedLen = entry.size
+                            expectedStamp = "${entry.size}:${entry.crc}"
+                        }
+                    }
+                }
+            }
+        }
+
+        val stampFile = File(destFile.parentFile, ".${destFile.name}.stamp")
+        val stampMatches = expectedStamp.isEmpty() ||
+            (stampFile.isFile && runCatching { stampFile.readText().trim() == expectedStamp }.getOrDefault(false))
+        if (destFile.isFile && destFile.length() > 0L && (expectedLen <= 0L || destFile.length() == expectedLen) && stampMatches) {
             return destFile
         }
         destFile.parentFile?.mkdirs()
@@ -225,6 +246,9 @@ object ModelLocator {
         }
         if (destFile.exists()) destFile.delete()
         tmp.renameTo(destFile)
+        if (expectedStamp.isNotEmpty()) {
+            runCatching { stampFile.writeText(expectedStamp) }
+        }
         destFile
     }.getOrNull()
 

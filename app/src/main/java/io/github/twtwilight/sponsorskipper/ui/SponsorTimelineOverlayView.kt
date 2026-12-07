@@ -2,17 +2,23 @@ package io.github.twtwilight.sponsorskipper.ui
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.ColorFilter
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.LayerDrawable
 import android.util.AttributeSet
 import android.view.View
+import android.widget.AbsSeekBar
 import android.widget.ProgressBar
 import io.github.twtwilight.sponsorskipper.model.ExtensionSettings
 import io.github.twtwilight.sponsorskipper.model.SkipAction
 import io.github.twtwilight.sponsorskipper.model.SponsorSegment
 import io.github.twtwilight.sponsorskipper.model.TimeRange
+import java.lang.ref.WeakReference
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -143,6 +149,172 @@ class SponsorTimelineOverlayView @JvmOverloads constructor(
 
     private fun dp(v: Float): Float = v * resources.displayMetrics.density
 
+    data class TimelineDrawState(
+        val durationSec: Double,
+        val segments: List<SponsorSegment>,
+        val scannedRanges: List<TimeRange>,
+        val settings: ExtensionSettings,
+    )
+
+    /**
+     * Drawable wrapper installed directly onto Bilibili's `ProgressBar.progressDrawable` layers
+     * (matching BBZQ's `SkipVideoAdMarkerDrawableWrapper` architecture):
+     * - Draws inside the EXACT `Canvas` transform and `bounds` that `ProgressBar`/`LayerDrawable`
+     *   uses for its own track, eliminating left/right padding or `thumbOffset` gaps.
+     * - Renders scanned range on the `background` layer (under the pink played bar & TV thumb)
+     *   and sponsor segments on the `progress` layer (over the played bar, still under the TV thumb).
+     */
+    class SponsorTrackDrawableWrapper(
+        private val wrapped: Drawable,
+        private val progressBarRef: WeakReference<ProgressBar>,
+        private val drawScanned: Boolean,
+        private val drawSegments: Boolean,
+        private val stateProvider: (ProgressBar) -> TimelineDrawState?,
+    ) : Drawable(), Drawable.Callback {
+
+        private val rect = RectF()
+        private val clipPath = Path()
+        private val scannedPaint = Paint().apply {
+            color = SCANNED_TRACK_COLOR
+            style = Paint.Style.FILL
+        }
+        private val segmentPaint = Paint().apply {
+            style = Paint.Style.FILL
+        }
+
+        init {
+            wrapped.callback = this
+        }
+
+        override fun draw(canvas: Canvas) {
+            wrapped.draw(canvas)
+
+            val pb = progressBarRef.get() ?: return
+            val state = stateProvider(pb) ?: return
+            val dur = state.durationSec
+            val settings = state.settings
+            if (dur <= 0.0 || !settings.enabled || !settings.showSeekBarOverlay) return
+
+            val b = bounds
+            if (b.width() <= 4 || b.height() <= 0) return
+
+            val trackLeft = b.left.toFloat()
+            val trackRight = b.right.toFloat()
+            val trackTop = b.top.toFloat()
+            val trackBottom = b.bottom.toFloat()
+            val trackWidth = trackRight - trackLeft
+            if (trackWidth <= 4f || trackBottom <= trackTop) return
+
+            // Bilibili's PlayerSeekWidget3 visually extends its rounded track caps by `thumbOffset`
+            // on both sides of `bounds.left..bounds.right` while thumb center travels `0..trackWidth`.
+            val capExt = if (pb is AbsSeekBar &&
+                pb.thumbOffset > 0 &&
+                pb.paddingLeft >= pb.thumbOffset &&
+                pb.paddingRight >= pb.thumbOffset
+            ) {
+                pb.thumbOffset.toFloat()
+            } else {
+                0f
+            }
+            val fullLeft = trackLeft - capExt
+            val fullRight = trackRight + capExt
+            val isRtl = pb.layoutDirection == View.LAYOUT_DIRECTION_RTL
+            val d = pb.resources.displayMetrics.density
+
+            val saveCount = canvas.save()
+            if (capExt > 0f) {
+                val radius = (trackBottom - trackTop) / 2f
+                clipPath.rewind()
+                clipPath.addRoundRect(fullLeft, trackTop, fullRight, trackBottom, radius, radius, Path.Direction.CW)
+                canvas.clipPath(clipPath)
+            } else {
+                canvas.clipRect(fullLeft, trackTop, fullRight, trackBottom)
+            }
+
+            if (drawScanned && settings.showScannedTrack && state.scannedRanges.isNotEmpty()) {
+                for (range in state.scannedRanges) {
+                    val f0 = (range.start / dur).coerceIn(0.0, 1.0).toFloat()
+                    val f1 = (range.end / dur).coerceIn(0.0, 1.0).toFloat()
+                    if (f1 <= f0) continue
+                    val x0 = if (isRtl) {
+                        if (f1 >= 0.999f) fullLeft else trackRight - f1 * trackWidth
+                    } else {
+                        if (f0 <= 0.001f) fullLeft else trackLeft + f0 * trackWidth
+                    }
+                    val x1 = if (isRtl) {
+                        if (f0 <= 0.001f) fullRight else trackRight - f0 * trackWidth
+                    } else {
+                        if (f1 >= 0.999f) fullRight else trackLeft + f1 * trackWidth
+                    }
+                    rect.set(x0, trackTop, x1, trackBottom)
+                    canvas.drawRect(rect, scannedPaint)
+                }
+            }
+
+            if (drawSegments && state.segments.isNotEmpty()) {
+                val minWidthPx = 2f * d
+                val segs = state.segments
+                val sorted = if (segs.size > 1) segs.sortedByDescending { it.end - it.start } else segs
+                for (seg in sorted) {
+                    if (settings.actionFor(seg.category) == SkipAction.DISABLED) continue
+                    val f0 = (seg.start / dur).coerceIn(0.0, 1.0).toFloat()
+                    val f1 = (seg.end / dur).coerceIn(0.0, 1.0).toFloat()
+                    if (f1 <= f0) continue
+                    val raw0 = if (isRtl) {
+                        if (f1 >= 0.999f) fullLeft else trackRight - f1 * trackWidth
+                    } else {
+                        if (f0 <= 0.001f) fullLeft else trackLeft + f0 * trackWidth
+                    }
+                    val raw1 = if (isRtl) {
+                        if (f0 <= 0.001f) fullRight else trackRight - f0 * trackWidth
+                    } else {
+                        if (f1 >= 0.999f) fullRight else trackLeft + f1 * trackWidth
+                    }
+                    val x0 = raw0.coerceIn(fullLeft, fullRight)
+                    val x1 = max(x0 + minWidthPx, raw1).coerceAtMost(fullRight)
+                    segmentPaint.color = (seg.category.colorInt and 0x00FFFFFF) or SEGMENT_ALPHA_BITS
+                    rect.set(x0, trackTop, x1, trackBottom)
+                    canvas.drawRect(rect, segmentPaint)
+                }
+            }
+
+            canvas.restoreToCount(saveCount)
+        }
+
+        override fun setBounds(left: Int, top: Int, right: Int, bottom: Int) {
+            super.setBounds(left, top, right, bottom)
+            wrapped.setBounds(left, top, right, bottom)
+        }
+
+        override fun setBounds(bounds: Rect) {
+            super.setBounds(bounds)
+            wrapped.bounds = bounds
+        }
+
+        override fun setAlpha(alpha: Int) {
+            wrapped.alpha = alpha
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            wrapped.colorFilter = colorFilter
+        }
+
+        @Deprecated("Deprecated in Java")
+        @Suppress("DEPRECATION")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+
+        override fun getIntrinsicWidth(): Int = wrapped.intrinsicWidth
+        override fun getIntrinsicHeight(): Int = wrapped.intrinsicHeight
+        override fun getPadding(padding: Rect): Boolean = wrapped.getPadding(padding)
+        override fun isStateful(): Boolean = wrapped.isStateful
+        override fun onStateChange(state: IntArray): Boolean = wrapped.setState(state)
+        override fun onLevelChange(level: Int): Boolean = wrapped.setLevel(level)
+        override fun onLayoutDirectionChanged(layoutDirection: Int): Boolean = wrapped.setLayoutDirection(layoutDirection)
+        override fun invalidateDrawable(who: Drawable) = invalidateSelf()
+        override fun scheduleDrawable(who: Drawable, what: Runnable, `when`: Long) = scheduleSelf(what, `when`)
+        override fun unscheduleDrawable(who: Drawable, what: Runnable) = unscheduleSelf(what)
+    }
+
     companion object {
         // Exact PC `content.css` constants:
         // .ssn-scanned-track { background-color: #7dd3fc; opacity: 0.28; border-radius: 0; }
@@ -150,120 +322,66 @@ class SponsorTimelineOverlayView @JvmOverloads constructor(
         private const val SCANNED_TRACK_COLOR = 0x477DD3FC // #7dd3fc @ 28% alpha
         private val SEGMENT_ALPHA_BITS = (255f * 0.85f).roundToInt().coerceIn(0, 255) shl 24
 
-        private val sharedScannedPaint = Paint().apply {
-            color = SCANNED_TRACK_COLOR
-            style = Paint.Style.FILL
-        }
-        private val sharedSegmentPaint = Paint().apply {
-            style = Paint.Style.FILL
-        }
-        private val sharedRect = RectF()
-
         /**
-         * Resolves the exact slim visual track rect inside a Bilibili `ProgressBar`/`SeekBar`
-         * matching `ProgressBar.drawTrack()` coordinates (`paddingLeft + bounds.left`, etc.).
+         * Installs `SponsorTrackDrawableWrapper` onto a Bilibili `ProgressBar`'s `progressDrawable`
+         * if not already attached. Safe to call repeatedly from `ProgressBar.onDraw` (O(1) no-op
+         * once wrapped) and coexists cleanly with BBZQ's `SkipVideoAdMarkerDrawableWrapper`.
          */
-        private fun resolveTrackBounds(progressBar: ProgressBar, out: RectF): Boolean {
-            val viewW = progressBar.width
-            val viewH = progressBar.height
-            if (viewW <= 16 || viewH <= 0) return false
-
-            val d = progressBar.resources.displayMetrics.density
-            val maxThinTrackPx = (10f * d).roundToInt()
-
-            val drawable = progressBar.progressDrawable
-            val trackBounds: Rect? = when (drawable) {
-                is LayerDrawable -> {
-                    val bg = drawable.findDrawableByLayerId(android.R.id.background)
-                        ?: drawable.findDrawableByLayerId(android.R.id.progress)
-                        ?: if (drawable.numberOfLayers > 0) drawable.getDrawable(0) else null
-                    bg?.bounds?.takeIf { it.width() > 16 && it.height() > 0 }
-                        ?: drawable.bounds.takeIf { it.width() > 16 && it.height() > 0 }
-                }
-                else -> drawable?.bounds?.takeIf { it.width() > 16 && it.height() > 0 }
-            }
-
-            val leftX: Float
-            val rightX: Float
-            val topY: Float
-            val bottomY: Float
-
-            if (trackBounds != null) {
-                leftX = progressBar.paddingLeft + trackBounds.left.toFloat()
-                rightX = progressBar.paddingLeft + trackBounds.right.toFloat()
-                if (trackBounds.height() in 1..maxThinTrackPx) {
-                    topY = progressBar.paddingTop + trackBounds.top.toFloat()
-                    bottomY = progressBar.paddingTop + trackBounds.bottom.toFloat()
-                } else {
-                    val centerY = progressBar.paddingTop + trackBounds.exactCenterY()
-                    val halfH = min(1.5f * d, max(1f * d, trackBounds.height() / 2f))
-                    topY = centerY - halfH
-                    bottomY = centerY + halfH
-                }
-            } else {
-                leftX = progressBar.paddingLeft.toFloat()
-                rightX = (viewW - progressBar.paddingRight).toFloat()
-                val contentH = max(0, viewH - progressBar.paddingTop - progressBar.paddingBottom)
-                val centerY = progressBar.paddingTop + contentH / 2f
-                val halfH = min(1.5f * d, max(1f * d, contentH / 2f))
-                topY = centerY - halfH
-                bottomY = centerY + halfH
-            }
-
-            if (rightX - leftX <= 16f || bottomY <= topY) return false
-            out.set(leftX, topY, rightX, bottomY)
-            return true
-        }
-
-        fun drawOnProgressBarCanvas(
+        fun ensureAttached(
             progressBar: ProgressBar,
-            canvas: Canvas,
-            durationSec: Double,
-            segments: List<SponsorSegment>,
-            scannedRanges: List<TimeRange>,
-            settings: ExtensionSettings,
-        ) {
-            if (durationSec <= 0.0 || !settings.enabled || !settings.showSeekBarOverlay) return
-            if (segments.isEmpty() && scannedRanges.isEmpty()) return
+            stateProvider: (ProgressBar) -> TimelineDrawState?,
+        ): Boolean {
+            val drawable = progressBar.progressDrawable ?: return false
+            val weakBar = WeakReference(progressBar)
+            if (drawable is LayerDrawable) {
+                val count = drawable.numberOfLayers
+                if (count <= 0) return false
+                val bgIndex = (0 until count).firstOrNull { drawable.getId(it) == android.R.id.background } ?: 0
+                val progIndex = (0 until count).firstOrNull { drawable.getId(it) == android.R.id.progress }
+                    ?: (count - 1)
 
-            if (!resolveTrackBounds(progressBar, sharedRect)) return
-            val trackLeft = sharedRect.left
-            val trackRight = sharedRect.right
-            val trackTop = sharedRect.top
-            val trackBottom = sharedRect.bottom
-            val trackWidth = trackRight - trackLeft
-            val isRtl = progressBar.layoutDirection == View.LAYOUT_DIRECTION_RTL
-            val d = progressBar.resources.displayMetrics.density
-
-            // 1. PC-aligned pale-blue scanned range (`#7dd3fc` @ 0.28 opacity, border-radius: 0)
-            if (settings.showScannedTrack) {
-                for (range in scannedRanges) {
-                    val f0 = (range.start / durationSec).coerceIn(0.0, 1.0).toFloat()
-                    val f1 = (range.end / durationSec).coerceIn(0.0, 1.0).toFloat()
-                    if (f1 <= f0) continue
-                    val x0 = if (isRtl) trackRight - f1 * trackWidth else trackLeft + f0 * trackWidth
-                    val x1 = if (isRtl) trackRight - f0 * trackWidth else trackLeft + f1 * trackWidth
-                    sharedRect.set(x0, trackTop, x1, trackBottom)
-                    canvas.drawRect(sharedRect, sharedScannedPaint)
+                var changed = false
+                if (bgIndex == progIndex) {
+                    val cur = drawable.getDrawable(bgIndex)
+                    if (cur != null && cur !is SponsorTrackDrawableWrapper) {
+                        val b = Rect(cur.bounds)
+                        val wrapper = SponsorTrackDrawableWrapper(cur, weakBar, drawScanned = true, drawSegments = true, stateProvider = stateProvider)
+                        if (!b.isEmpty) wrapper.bounds = b
+                        drawable.setDrawable(bgIndex, wrapper)
+                        changed = true
+                    }
+                } else {
+                    val curBg = drawable.getDrawable(bgIndex)
+                    if (curBg != null && curBg !is SponsorTrackDrawableWrapper) {
+                        val b = Rect(curBg.bounds)
+                        val wrapper = SponsorTrackDrawableWrapper(curBg, weakBar, drawScanned = true, drawSegments = false, stateProvider = stateProvider)
+                        if (!b.isEmpty) wrapper.bounds = b
+                        drawable.setDrawable(bgIndex, wrapper)
+                        changed = true
+                    }
+                    val curProg = drawable.getDrawable(progIndex)
+                    if (curProg != null && curProg !is SponsorTrackDrawableWrapper) {
+                        val b = Rect(curProg.bounds)
+                        val wrapper = SponsorTrackDrawableWrapper(curProg, weakBar, drawScanned = false, drawSegments = true, stateProvider = stateProvider)
+                        if (!b.isEmpty) wrapper.bounds = b
+                        drawable.setDrawable(progIndex, wrapper)
+                        changed = true
+                    }
                 }
+                if (changed) {
+                    drawable.invalidateSelf()
+                    progressBar.invalidate()
+                }
+                return true
+            } else if (drawable !is SponsorTrackDrawableWrapper) {
+                val b = Rect(drawable.bounds)
+                val wrapper = SponsorTrackDrawableWrapper(drawable, weakBar, drawScanned = true, drawSegments = true, stateProvider = stateProvider)
+                if (!b.isEmpty) wrapper.bounds = b
+                progressBar.progressDrawable = wrapper
+                progressBar.invalidate()
+                return true
             }
-
-            // 2. PC-aligned category colored segments (0.85 opacity, min-width: 2dp, border-radius: 0, longest-first)
-            val minWidthPx = 2f * d
-            val sorted = if (segments.size > 1) segments.sortedByDescending { it.end - it.start } else segments
-            for (seg in sorted) {
-                if (settings.actionFor(seg.category) == SkipAction.DISABLED) continue
-                val f0 = (seg.start / durationSec).coerceIn(0.0, 1.0).toFloat()
-                val f1 = (seg.end / durationSec).coerceIn(0.0, 1.0).toFloat()
-                if (f1 <= f0) continue
-                val raw0 = if (isRtl) trackRight - f1 * trackWidth else trackLeft + f0 * trackWidth
-                val raw1 = if (isRtl) trackRight - f0 * trackWidth else trackLeft + f1 * trackWidth
-                val x0 = raw0.coerceIn(trackLeft, trackRight)
-                val x1 = max(x0 + minWidthPx, raw1).coerceAtMost(trackRight)
-                sharedSegmentPaint.color = (seg.category.colorInt and 0x00FFFFFF) or SEGMENT_ALPHA_BITS
-                sharedRect.set(x0, trackTop, x1, trackBottom)
-                canvas.drawRect(sharedRect, sharedSegmentPaint)
-            }
+            return true
         }
     }
 }

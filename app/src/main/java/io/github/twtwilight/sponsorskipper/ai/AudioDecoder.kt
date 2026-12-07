@@ -41,6 +41,15 @@ object AudioDecoder {
         val mimeType: String,
     )
 
+    data class StreamDecodeStats(
+        val totalSamples: Int,
+        val durationSec: Double,
+        val trackDurationSec: Double,
+        val sourceSampleRate: Int,
+        val sourceChannels: Int,
+        val mimeType: String,
+    )
+
     private class FloatGrowBuffer(initialCapacity: Int = 16000 * 60) {
         private var buf = FloatArray(max(1024, initialCapacity))
         var size: Int = 0
@@ -60,7 +69,7 @@ object AudioDecoder {
     private class StreamingResampler(
         private var srcRate: Int,
         private val dstRate: Int = TARGET_RATE,
-        private val out: FloatGrowBuffer,
+        private val emitSample: (Float) -> Unit,
     ) {
         private var ratio: Double = srcRate.toDouble() / dstRate.toDouble()
         private var srcPos: Double = 0.0
@@ -77,7 +86,7 @@ object AudioDecoder {
         fun pushMono(chunk: FloatArray, count: Int) {
             if (count <= 0) return
             if (srcRate == dstRate) {
-                for (i in 0 until count) out.append(chunk[i])
+                for (i in 0 until count) emitSample(chunk[i])
                 return
             }
             var pos = srcPos
@@ -86,7 +95,7 @@ object AudioDecoder {
                 val frac = (pos - idx0).toFloat()
                 val s0 = if (idx0 < 0) prevSample else chunk[idx0]
                 val s1 = chunk[idx0 + 1]
-                out.append(s0 + (s1 - s0) * frac)
+                emitSample(s0 + (s1 - s0) * frac)
                 pos += ratio
             }
             prevSample = chunk[count - 1]
@@ -96,7 +105,7 @@ object AudioDecoder {
 
         fun flush() {
             if (srcRate != dstRate && hasPrev && srcPos < 0.0 && srcPos > -1.0) {
-                out.append(prevSample)
+                emitSample(prevSample)
             }
         }
     }
@@ -252,6 +261,39 @@ object AudioDecoder {
         endSec: Double = Double.POSITIVE_INFINITY,
         cancelFlag: AtomicBoolean? = null,
     ): DecodedAudio {
+        val outBuf = FloatGrowBuffer(16000 * 60)
+        val stats = decodeFileStreaming16k(
+            file = file,
+            startSec = startSec,
+            endSec = endSec,
+            cancelFlag = cancelFlag,
+            onPcmBlock = { block, count, _ ->
+                for (i in 0 until count) outBuf.append(block[i])
+            },
+        )
+        val pcm = outBuf.toFloatArray()
+        return DecodedAudio(
+            pcm16k = pcm,
+            durationSec = pcm.size.toDouble() / TARGET_RATE.toDouble(),
+            sourceSampleRate = stats.sourceSampleRate,
+            sourceChannels = stats.sourceChannels,
+            mimeType = stats.mimeType,
+        )
+    }
+
+    /**
+     * Streams decoded 16 kHz mono float32 PCM blocks incrementally as `MediaCodec` outputs frames,
+     * allowing downstream SenseVoice encoding to start after the first ~36s instead of blocking
+     * for the entire audio file to finish decoding.
+     */
+    fun decodeFileStreaming16k(
+        file: File,
+        startSec: Double = 0.0,
+        endSec: Double = Double.POSITIVE_INFINITY,
+        cancelFlag: AtomicBoolean? = null,
+        onTrackDuration: ((trackDurationSec: Double) -> Unit)? = null,
+        onPcmBlock: (samples: FloatArray, count: Int, decodeMsSoFar: Long) -> Unit,
+    ): StreamDecodeStats {
         require(file.exists() && file.length() > 0L) {
             "Audio file missing or empty: ${file.absolutePath}"
         }
@@ -292,6 +334,10 @@ object AudioDecoder {
             } else {
                 0L
             }
+            val trackDurationSec = if (trackDurationUs > 0L) trackDurationUs / 1_000_000.0 else 0.0
+            if (trackDurationSec > 0.0) {
+                onTrackDuration?.invoke(trackDurationSec)
+            }
 
             val hasEndLimit = endSec.isFinite()
             val startUs = max(0L, (startSec * 1_000_000.0).toLong())
@@ -300,16 +346,27 @@ object AudioDecoder {
                 extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             }
 
-            val estSec = if (trackDurationUs > 0L) {
-                val durS = trackDurationUs / 1_000_000.0
-                val clipped = if (endSec.isFinite()) min(durS, endSec) - max(0.0, startSec) else durS
-                max(10.0, clipped + 2.0)
-            } else {
-                120.0
+            val blockSize = 16000 // ~1.0s per callback batch
+            val blockBuf = FloatArray(blockSize)
+            var blockCount = 0
+            var totalSamples = 0
+            var decodeAccumMs = 0L
+
+            fun flushBlock() {
+                if (blockCount > 0) {
+                    val c = blockCount
+                    blockCount = 0
+                    onPcmBlock(blockBuf, c, decodeAccumMs)
+                }
             }
 
-            val outBuf = FloatGrowBuffer((estSec * TARGET_RATE).toInt().coerceIn(16000, 16000 * 1500))
-            val resampler = StreamingResampler(sampleRate, TARGET_RATE, outBuf)
+            val resampler = StreamingResampler(sampleRate, TARGET_RATE) { v ->
+                blockBuf[blockCount++] = v
+                totalSamples++
+                if (blockCount >= blockSize) {
+                    flushBlock()
+                }
+            }
 
             codec = MediaCodec.createDecoderByType(mime)
             codec.configure(trackFormat, null, null, 0)
@@ -322,6 +379,7 @@ object AudioDecoder {
 
             while (!outputDone) {
                 if (cancelFlag?.get() == true) throw CancellationException("Audio decode cancelled")
+                val iterT0 = SystemClock.elapsedRealtime()
                 if (!inputDone) {
                     var inIdx = codec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
                     while (inIdx >= 0 && !inputDone) {
@@ -348,8 +406,10 @@ object AudioDecoder {
                 }
 
                 var outIdx = codec.dequeueOutputBuffer(bufferInfo, DEQUEUE_TIMEOUT_US)
+                decodeAccumMs += SystemClock.elapsedRealtime() - iterT0
                 while (outIdx >= 0 || outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     if (cancelFlag?.get() == true) throw CancellationException("Audio decode cancelled")
+                    val frameT0 = SystemClock.elapsedRealtime()
                     when {
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             val newFmt = codec.outputFormat
@@ -365,6 +425,7 @@ object AudioDecoder {
                             ) {
                                 pcmEncoding = newFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
                             }
+                            decodeAccumMs += SystemClock.elapsedRealtime() - frameT0
                         }
                         outIdx >= 0 -> {
                             val outByteBuf = codec.getOutputBuffer(outIdx)
@@ -372,6 +433,7 @@ object AudioDecoder {
                             val inWindow = (startUs == 0L || ptsUs >= startUs - 50_000L) &&
                                 (!hasEndLimit || ptsUs <= endUs + 50_000L)
 
+                            var numFrames = 0
                             if (outByteBuf != null && bufferInfo.size > 0 && inWindow) {
                                 outByteBuf.position(bufferInfo.offset)
                                 outByteBuf.limit(bufferInfo.offset + bufferInfo.size)
@@ -380,17 +442,16 @@ object AudioDecoder {
 
                                 if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
                                     val fb = outByteBuf.slice().order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-                                    val numFrames = fb.remaining() / ch
+                                    numFrames = fb.remaining() / ch
                                     if (monoScratch.size < numFrames) monoScratch = FloatArray(numFrames)
                                     for (f in 0 until numFrames) {
                                         var sum = 0f
                                         for (c in 0 until ch) sum += fb.get()
                                         monoScratch[f] = sum * invCh
                                     }
-                                    resampler.pushMono(monoScratch, numFrames)
                                 } else {
                                     val sb = outByteBuf.slice().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                                    val numFrames = sb.remaining() / ch
+                                    numFrames = sb.remaining() / ch
                                     if (monoScratch.size < numFrames) monoScratch = FloatArray(numFrames)
                                     val scale = invCh / 32768.0f
                                     for (f in 0 until numFrames) {
@@ -398,26 +459,35 @@ object AudioDecoder {
                                         for (c in 0 until ch) sum += sb.get().toFloat()
                                         monoScratch[f] = sum * scale
                                     }
-                                    resampler.pushMono(monoScratch, numFrames)
                                 }
                             }
 
                             codec.releaseOutputBuffer(outIdx, false)
+                            decodeAccumMs += SystemClock.elapsedRealtime() - frameT0
+
+                            if (numFrames > 0) {
+                                resampler.pushMono(monoScratch, numFrames)
+                            }
+
                             if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                                 outputDone = true
                                 break
                             }
                         }
                     }
+                    val nextT0 = SystemClock.elapsedRealtime()
                     outIdx = codec.dequeueOutputBuffer(bufferInfo, 0L)
+                    decodeAccumMs += SystemClock.elapsedRealtime() - nextT0
                 }
             }
 
             resampler.flush()
-            val pcm = outBuf.toFloatArray()
-            return DecodedAudio(
-                pcm16k = pcm,
-                durationSec = pcm.size.toDouble() / TARGET_RATE.toDouble(),
+            flushBlock()
+            val decodedDurSec = totalSamples.toDouble() / TARGET_RATE.toDouble()
+            return StreamDecodeStats(
+                totalSamples = totalSamples,
+                durationSec = decodedDurSec,
+                trackDurationSec = trackDurationSec,
                 sourceSampleRate = sampleRate,
                 sourceChannels = channelCount,
                 mimeType = mime,

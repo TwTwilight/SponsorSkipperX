@@ -391,12 +391,11 @@ class XposedEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
             "onDraw",
             Canvas::class.java,
             object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
+                override fun beforeHookedMethod(param: MethodHookParam) {
                     val pb = param.thisObject as? ProgressBar ?: return
                     if (pb.isIndeterminate || pb.width <= 120) return
                     if (!isBilibiliPlayerProgressBar(pb)) return
-                    val canvas = param.args[0] as? Canvas ?: return
-                    PlaybackSessionController.onProgressBarDraw(pb, canvas)
+                    PlaybackSessionController.onProgressBarBeforeDraw(pb)
                 }
             },
         )

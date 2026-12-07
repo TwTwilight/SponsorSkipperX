@@ -39,6 +39,12 @@ val baseReleaseName: String =
 val computedVersionCode: Int =
     System.getenv("SSX_VERSION_CODE")?.toIntOrNull() ?: gitCommitCount
 
+val requestedAbis: List<String> = (
+    findProperty("ssxAbis")?.toString()
+        ?: System.getenv("SSX_ABIS")
+        ?: "arm64-v8a"
+    ).split(",").map { it.trim() }.filter { it.isNotEmpty() }
+
 android {
     namespace = "io.github.twtwilight.sponsorskipper"
     compileSdk = 35
@@ -52,7 +58,7 @@ android {
         buildConfigField("String", "RELEASE_NAME", "\"$baseReleaseName\"")
 
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += requestedAbis
         }
     }
 
@@ -73,8 +79,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
             } else {
@@ -103,14 +109,10 @@ android {
         buildConfig = true
     }
 
-    androidResources {
-        noCompress += listOf("onnx", "ort", "json")
-    }
-
     packaging {
         jniLibs {
-            // STORED entries allow direct System.load("base.apk!/lib/arm64-v8a/lib*.so") inside LSPosed
-            useLegacyPackaging = false
+            // Compress .so inside APK (~22 MB saved) and extract to nativeLibraryDir at install time
+            useLegacyPackaging = true
         }
         resources {
             excludes += setOf(
@@ -132,7 +134,7 @@ android {
 dependencies {
     compileOnly("de.robv.android.xposed:api:82")
     implementation("org.luckypray:dexkit:2.3.1")
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.23.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     testImplementation("junit:junit:4.13.2")
