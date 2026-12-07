@@ -1,0 +1,4 @@
+-keep class io.github.twtwilight.sponsorskipper.xposed.** { *; }
+-keep class org.luckypray.dexkit.** { *; }
+-keep class ai.onnxruntime.** { *; }
+-dontwarn de.robv.android.xposed.**

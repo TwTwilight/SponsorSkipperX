@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Shield outline + skip play glyph -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M54,23 L30,33.2 L30,50.6 C30,66.2 40.2,80.3 54,84.5 C67.8,80.3 78,66.2 78,50.6 L78,33.2 Z M43.5,41.6 L57.9,51.5 L43.5,61.4 Z M60.6,41.6 L65.4,41.6 L65.4,61.4 L60.6,61.4 Z" />
+</vector>

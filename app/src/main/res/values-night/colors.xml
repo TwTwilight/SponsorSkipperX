@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="page_background">#121212</color>
+    <color name="card_background">#1E1E1E</color>
+    <color name="toolbar_background">#1E1E1E</color>
+    <color name="title_text">#E6E6E6</color>
+    <color name="body_text">#D0D0D0</color>
+    <color name="summary_text">#8A8A8A</color>
+    <color name="section_label">#707070</color>
+    <color name="divider">#2C2C2C</color>
+
+    <color name="accent_pink">#FB7299</color>
+    <color name="accent_primary">#F06595</color>
+    <color name="on_accent_primary">#1E1E1E</color>
+    <color name="secondary_button_background">#2C2C2C</color>
+
+    <color name="tile_general_background">#1E2A3F</color>
+    <color name="tile_general_icon">#8EB0F0</color>
+    <color name="tile_page_background">#3A1F2B</color>
+    <color name="tile_page_icon">#F78FB3</color>
+    <color name="tile_advanced_background">#2F2848</color>
+    <color name="tile_advanced_icon">#CDBFF5</color>
+
+    <color name="status_ok_background">#16301F</color>
+    <color name="status_ok_icon">#7FD6A1</color>
+    <color name="status_warn_background">#3A2D17</color>
+    <color name="status_warn_icon">#F2C27A</color>
+
+    <color name="badge_restart_text">#F2C27A</color>
+    <color name="badge_restart_background">#3A2D17</color>
+    <color name="badge_info_text">#8EB0F0</color>
+    <color name="badge_info_background">#1E2A3F</color>
+
+    <color name="preview_surface">#141518</color>
+</resources>

@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SponsorSkipperX</string>
+    <string name="xposed_description">本地纯音频 AI 识别并自动跳过 B 站恰饭广告片段（SenseVoice + SponsorNet V2 + DexKit）</string>
+
+    <string name="settings_title">SponsorSkipperX</string>
+    <string name="toolbar_restart_bili">重启 B 站</string>
+    <string name="settings_search_desc">搜索设置项</string>
+
+    <string name="status_connected">已激活 · Bilibili %1$s</string>
+    <string name="status_active_waiting">模块已激活 · 等待连接 B 站</string>
+    <string name="status_inactive">模块未激活</string>
+    <string name="status_inactive_hint">请在 LSPosed 中启用本模块并勾选哔哩哔哩</string>
+    <string name="status_connected_hint">本地纯音频 ONNX 推理 · 离线零上报</string>
+
+    <string name="chip_lsposed">LSPosed %1$d</string>
+    <string name="chip_symbol_ok">符号就绪 (%1$d/%2$d)</string>
+    <string name="chip_symbol_pending">待连接宿主</string>
+    <string name="chip_model_ok">模型就绪</string>
+    <string name="chip_model_missing">缺少模型</string>
+    <string name="chip_rules_enabled">已启用 %1$d 类</string>
+
+    <string name="action_restart_bilibili">重启哔哩哔哩</string>
+    <string name="action_open_selftest">本地自测</string>
+    <string name="restart_dialog_title">重启哔哩哔哩</string>
+    <string name="restart_dialog_message">将尝试通过 Root 重启哔哩哔哩（%1$s）以应用模块更改或刷新 DexKit 符号缓存。</string>
+    <string name="restart_dialog_confirm">立即重启</string>
+    <string name="restart_in_progress">正在重启哔哩哔哩…</string>
+    <string name="restart_success">已重启哔哩哔哩</string>
+    <string name="restart_fallback_launched">未获取到 Root，已直接拉起哔哩哔哩（请手动划掉后重启）</string>
+    <string name="restart_failed_pkg_not_found">未检测到已安装的哔哩哔哩客户端</string>
+    <string name="restart_failed_root_required">重启失败，请手动重启哔哩哔哩</string>
+    <string name="dialog_cancel">取消</string>
+    <string name="dialog_ok">确定</string>
+
+    <string name="section_core">核心功能</string>
+    <string name="section_engine">引擎与诊断</string>
+    <string name="section_more">更多</string>
+
+    <string name="cat_rules_title">AI 跳过规则</string>
+    <string name="cat_rules_summary">总开关与 5 类广告片段的跳过策略</string>
+    <string name="cat_tune_title">识别精度与行为</string>
+    <string name="cat_tune_summary">灵敏度预设、判定阈值、拖入策略与加速</string>
+    <string name="cat_overlay_title">播放器外观与预览</string>
+    <string name="cat_overlay_summary">进度条高亮、扫描进度与提示条实时预览</string>
+    <string name="cat_model_title">本地模型与自测</string>
+    <string name="cat_model_summary">ONNX 权重状态、导入模型与音频离线自测</string>
+    <string name="cat_cache_title">符号缓存与配置</string>
+    <string name="cat_cache_summary">DexKit 符号报告、缓存清理与配置导出导入</string>
+    <string name="cat_about_title">关于模块</string>
+
+    <string name="badge_restart">重启生效</string>
+    <string name="badge_local">纯本地</string>
+
+    <string name="search_hint">搜索设置项名称或说明…</string>
+    <string name="search_empty">未找到匹配的设置项</string>
+</resources>

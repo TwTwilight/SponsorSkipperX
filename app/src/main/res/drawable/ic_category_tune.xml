@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Sliders / tune -->
+    <path
+        android:pathData="M4 7h10M18 7h2M4 12h4M12 12h8M4 17h12M20 17h0"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M16 5a2 2 0 1 0 0 4a2 2 0 1 0 0 -4zM10 10a2 2 0 1 0 0 4a2 2 0 1 0 0 -4zM18 15a2 2 0 1 0 0 4a2 2 0 1 0 0 -4z"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2" />
+</vector>
