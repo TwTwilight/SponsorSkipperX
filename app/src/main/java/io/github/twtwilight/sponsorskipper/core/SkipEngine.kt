@@ -17,6 +17,7 @@ object SkipEngine {
         val excludedByUndo: Boolean = false,
         val manualOnlyThisVisit: Boolean = false,
         val autoSkippedThisVisit: Boolean = false,
+        val pendingUndoEntry: Boolean = false,
     )
 
     data class SkipEngineState(
@@ -93,6 +94,15 @@ object SkipEngine {
         return included
     }
 
+    fun computeUndoTargetTime(
+        segments: List<SponsorSegment>,
+        undoStartTime: Double,
+    ): Double {
+        val firstEnd = segments.minOfOrNull { it.end } ?: undoStartTime
+        val safeInsideOffset = min(0.05, max(0.01, (firstEnd - undoStartTime) / 4.0))
+        return max(0.0, undoStartTime + safeInsideOffset)
+    }
+
     fun markSegmentsUndone(
         state: SkipEngineState,
         undoneSegments: List<SponsorSegment>,
@@ -111,12 +121,60 @@ object SkipEngine {
         for (id in idsToExclude) {
             val prev = nextVisits[id] ?: SegmentVisit()
             nextVisits[id] = prev.copy(
-                inside = true,
+                inside = false,
                 excludedByUndo = true,
                 autoSkippedThisVisit = false,
+                pendingUndoEntry = true,
             )
         }
         return SkipEngineState(nextVisits)
+    }
+
+    fun markSegmentsReskipped(
+        state: SkipEngineState,
+        segments: List<SponsorSegment>,
+    ): SkipEngineState {
+        if (segments.isEmpty()) return state
+        val nextVisits = state.visits.toMutableMap()
+        for (seg in segments) {
+            nextVisits[seg.id] = SegmentVisit(
+                inside = true,
+                excludedByUndo = false,
+                manualOnlyThisVisit = false,
+                autoSkippedThisVisit = true,
+                pendingUndoEntry = false,
+            )
+        }
+        return SkipEngineState(nextVisits)
+    }
+
+    fun migrateVisitsForUpdatedSegments(
+        state: SkipEngineState,
+        prevSegments: List<SponsorSegment>,
+        nextSegments: List<SponsorSegment>,
+    ): SkipEngineState {
+        if (prevSegments.isEmpty() || nextSegments.isEmpty() || state.visits.isEmpty()) return state
+        val nextVisits = state.visits.toMutableMap()
+        var changed = false
+        for (nextSeg in nextSegments) {
+            if (nextVisits.containsKey(nextSeg.id)) continue
+            for (oldSeg in prevSegments) {
+                if (oldSeg.category != nextSeg.category) continue
+                val inter = max(0.0, min(oldSeg.end, nextSeg.end) - max(oldSeg.start, nextSeg.start))
+                if (inter <= 0.0) continue
+                val union = max(oldSeg.end, nextSeg.end) - min(oldSeg.start, nextSeg.start)
+                val minLen = max(0.5, min(oldSeg.end - oldSeg.start, nextSeg.end - nextSeg.start))
+                if ((union > 0.0 && inter / union >= 0.3) || inter / minLen >= 0.5) {
+                    val oldVisit = state.visits[oldSeg.id]
+                    if (oldVisit != null) {
+                        nextVisits[nextSeg.id] = oldVisit
+                        changed = true
+                    }
+                    break
+                }
+            }
+        }
+        return if (changed) SkipEngineState(nextVisits) else state
     }
 
     fun evaluateSkipStep(input: EvaluateInput): EvaluateResult {
@@ -127,13 +185,36 @@ object SkipEngine {
             val prev = state.visits[seg.id] ?: SegmentVisit()
             val nowInside = isInsideHalfOpen(time, seg)
             nextVisits[seg.id] = when {
+                nowInside && prev.pendingUndoEntry -> prev.copy(
+                    inside = true,
+                    excludedByUndo = true,
+                    autoSkippedThisVisit = false,
+                    pendingUndoEntry = false,
+                )
+                !nowInside && prev.pendingUndoEntry -> {
+                    if (isUserSeek) {
+                        SegmentVisit()
+                    } else {
+                        prev.copy(inside = false)
+                    }
+                }
                 nowInside && !prev.inside -> SegmentVisit(
                     inside = true,
                     excludedByUndo = false,
                     manualOnlyThisVisit = isUserSeek && !settings.skipOnSeekToSegment,
                     autoSkippedThisVisit = false,
                 )
-                !nowInside && prev.inside -> SegmentVisit()
+                !nowInside && prev.inside -> {
+                    if (!isUserSeek && prev.excludedByUndo && time < seg.start && time >= seg.start - 5.0) {
+                        prev.copy(
+                            inside = false,
+                            pendingUndoEntry = true,
+                            autoSkippedThisVisit = false,
+                        )
+                    } else {
+                        SegmentVisit()
+                    }
+                }
                 else -> prev.copy(inside = nowInside)
             }
         }

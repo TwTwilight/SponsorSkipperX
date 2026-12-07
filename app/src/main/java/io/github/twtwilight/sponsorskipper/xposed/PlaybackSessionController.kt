@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Runtime playback & AI inference controller living inside the hooked Bilibili process.
@@ -50,6 +51,13 @@ object PlaybackSessionController {
     private data class CachedAnalysis(
         val segments: List<SponsorSegment>,
         val durationSec: Double,
+    )
+
+    private data class PendingInternalSeek(
+        val fromSec: Double,
+        val targetSec: Double,
+        val startedAtElapsedMs: Long,
+        val isUndo: Boolean,
     )
 
     data class PlayerHandle(
@@ -130,6 +138,7 @@ object PlaybackSessionController {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessionLock = Any()
+    private val skipStateLock = Any()
 
     private var appContextRef: WeakReference<Context>? = null
     private var currentActivityRef: WeakReference<Activity>? = null
@@ -157,10 +166,12 @@ object PlaybackSessionController {
     @Volatile private var cachedSettings: ExtensionSettings = ExtensionSettings()
     @Volatile private var skipState: SkipEngine.SkipEngineState = SkipEngine.createInitialState()
     @Volatile private var lastPromptSegmentId: String? = null
+    @Volatile private var activeUndoneSegments: List<SponsorSegment> = emptyList()
     @Volatile private var lastManualSeekAtMs: Long = 0L
 
     private val internalSeekInProgress = AtomicBoolean(false)
     @Volatile private var lastInternalSeekAtMs: Long = 0L
+    @Volatile private var pendingInternalSeek: PendingInternalSeek? = null
 
     private var activeAnalysisJob: Job? = null
     private val pollScheduled = AtomicBoolean(false)
@@ -192,6 +203,7 @@ object PlaybackSessionController {
     fun onUserSeekDetected() {
         if (internalSeekInProgress.get()) return
         if (SystemClock.elapsedRealtime() - lastInternalSeekAtMs < 600L) return
+        pendingInternalSeek = null
         lastManualSeekAtMs = System.currentTimeMillis()
     }
 
@@ -332,8 +344,12 @@ object PlaybackSessionController {
             currentDurationSec = effectiveDurHint
             currentSegments = emptyList()
             scannedRanges = emptyList()
-            skipState = SkipEngine.createInitialState()
+            synchronized(skipStateLock) {
+                skipState = SkipEngine.createInitialState()
+            }
             lastPromptSegmentId = null
+            activeUndoneSegments = emptyList()
+            pendingInternalSeek = null
             invalidateSeekBars()
             hideActiveToast()
 
@@ -387,7 +403,7 @@ object PlaybackSessionController {
                                     }
                                     if (batchDur > 0.0) currentDurationSec = batchDur
                                     scannedRanges = batchScanned
-                                    currentSegments = batchSegments
+                                    replaceSegmentsLocked(batchSegments)
                                     invalidateSeekBars()
                                 }
                                 if (batchSegments.isNotEmpty()) {
@@ -448,6 +464,26 @@ object PlaybackSessionController {
         }
     }
 
+    private fun replaceSegmentsLocked(newSegments: List<SponsorSegment>) {
+        val prevSegments = currentSegments
+        currentSegments = newSegments
+        if (prevSegments.isNotEmpty() && newSegments.isNotEmpty()) {
+            synchronized(skipStateLock) {
+                skipState = SkipEngine.migrateVisitsForUpdatedSegments(skipState, prevSegments, newSegments)
+            }
+            val prevUndone = activeUndoneSegments
+            if (prevUndone.isNotEmpty()) {
+                activeUndoneSegments = prevUndone.mapNotNull { oldSeg ->
+                    newSegments.firstOrNull { it.id == oldSeg.id }
+                        ?: newSegments.firstOrNull { nextSeg ->
+                            nextSeg.category == oldSeg.category &&
+                                (min(oldSeg.end, nextSeg.end) - max(oldSeg.start, nextSeg.start)) >= 1.0
+                        }
+                }
+            }
+        }
+    }
+
     private fun applyFinalSegmentsLocked(
         generation: Long,
         videoKey: String,
@@ -455,7 +491,7 @@ object PlaybackSessionController {
         durationSec: Double,
     ) {
         if (generation != activeGeneration.get() || videoKey != currentVideoKey) return
-        currentSegments = segments
+        replaceSegmentsLocked(segments)
         if (durationSec > 0.0) currentDurationSec = durationSec
         scannedRanges = if (currentDurationSec > 0.0) listOf(TimeRange(0.0, currentDurationSec)) else emptyList()
         invalidateSeekBars()
@@ -517,15 +553,27 @@ object PlaybackSessionController {
         return null
     }
 
-    private fun invokeSeekTo(targetSec: Double): Boolean {
+    private fun invokeSeekTo(targetSec: Double, isUndo: Boolean = false): Boolean {
         val player = resolveActivePlayer() ?: return false
+        val fromSec = player.getPositionMs()?.let { it / 1000.0 }
         val targetMs = (targetSec * 1000.0).toLong().coerceAtLeast(0L)
         internalSeekInProgress.set(true)
         lastInternalSeekAtMs = SystemClock.elapsedRealtime()
         return try {
             val ok = player.seekToMs(targetMs)
             if (ok) {
-                logI("Seeked [${player.label}] -> ${String.format("%.2f", targetSec)}s")
+                val nowElapsed = SystemClock.elapsedRealtime()
+                pendingInternalSeek = if (fromSec != null) {
+                    PendingInternalSeek(
+                        fromSec = fromSec,
+                        targetSec = targetSec,
+                        startedAtElapsedMs = nowElapsed,
+                        isUndo = isUndo,
+                    )
+                } else {
+                    null
+                }
+                logI("Seeked [${player.label}] -> ${String.format("%.2f", targetSec)}s${if (isUndo) " (undo)" else ""}")
             }
             ok
         } finally {
@@ -563,20 +611,37 @@ object PlaybackSessionController {
         if (durSec <= 0.0) return
 
         val isUserSeek = (System.currentTimeMillis() - lastManualSeekAtMs) < 900L
-        val res = SkipEngine.evaluateSkipStep(
-            SkipEngine.EvaluateInput(
-                time = timeSec,
-                duration = durSec,
-                paused = !isPlaying,
-                waiting = false,
-                isUserSeek = isUserSeek,
-                segments = segments,
-                settings = cachedSettings,
-                state = skipState,
-            ),
-        )
-        skipState = res.nextState
+        val pendingSeek = pendingInternalSeek
+        if (pendingSeek != null) {
+            val elapsedMs = SystemClock.elapsedRealtime() - pendingSeek.startedAtElapsedMs
+            val jumpDist = abs(pendingSeek.targetSec - pendingSeek.fromSec)
+            val stillNearOrigin = jumpDist > 1.0 && abs(timeSec - pendingSeek.fromSec) < 1.5
+            if (isUserSeek || elapsedMs >= 1500L || !stillNearOrigin) {
+                pendingInternalSeek = null
+            } else {
+                // Async player seek has not moved position yet; wait for the next tick.
+                return
+            }
+        }
 
+        val res = synchronized(skipStateLock) {
+            val evaluated = SkipEngine.evaluateSkipStep(
+                SkipEngine.EvaluateInput(
+                    time = timeSec,
+                    duration = durSec,
+                    paused = !isPlaying,
+                    waiting = false,
+                    isUserSeek = isUserSeek,
+                    segments = segments,
+                    settings = cachedSettings,
+                    state = skipState,
+                ),
+            )
+            skipState = evaluated.nextState
+            evaluated
+        }
+
+        val generation = activeGeneration.get()
         when (val directive = res.directive) {
             is SkipEngine.SkipDirective.AutoSkip -> {
                 if (invokeSeekTo(directive.targetTime)) {
@@ -587,41 +652,110 @@ object PlaybackSessionController {
                             "${String.format("%.1f", timeSec)}s -> ${String.format("%.1f", directive.targetTime)}s",
                     )
                     mainHandler.post {
+                        if (generation != activeGeneration.get()) return@post
                         obtainOverlayToast()?.showAutoSkipNotice(
                             segments = directive.segments,
                             durationSec = cachedSettings.skipNoticeDurationSec,
                             onUndo = {
-                                skipState = SkipEngine.markSegmentsUndone(skipState, directive.segments, currentSegments)
-                                invokeSeekTo(directive.undoStartTime)
+                                if (generation != activeGeneration.get()) return@showAutoSkipNotice
+                                val latestSegments = currentSegments
+                                val undoTarget = SkipEngine.computeUndoTargetTime(
+                                    directive.segments,
+                                    directive.undoStartTime,
+                                )
+                                synchronized(skipStateLock) {
+                                    skipState = SkipEngine.markSegmentsUndone(
+                                        skipState,
+                                        directive.segments,
+                                        latestSegments,
+                                    )
+                                }
+                                val affected = (directive.segments + latestSegments.filter { other ->
+                                    directive.segments.any { u -> other.start < u.end && other.end > u.start }
+                                }).distinctBy { it.id }
+                                activeUndoneSegments = affected
+                                lastPromptSegmentId = affected.firstOrNull()?.id
+                                invokeSeekTo(undoTarget, isUndo = true)
+                                scheduleNextPoll()
                             },
-                            onReskip = { invokeSeekTo(directive.targetTime) },
+                            onReskip = {
+                                if (generation != activeGeneration.get()) return@showAutoSkipNotice
+                                val toReskip = if (activeUndoneSegments.isNotEmpty()) {
+                                    activeUndoneSegments
+                                } else {
+                                    directive.segments
+                                }
+                                synchronized(skipStateLock) {
+                                    skipState = SkipEngine.markSegmentsReskipped(skipState, toReskip)
+                                }
+                                activeUndoneSegments = emptyList()
+                                lastPromptSegmentId = null
+                                invokeSeekTo(directive.targetTime, isUndo = false)
+                                scheduleNextPoll()
+                            },
                         )
                     }
                 }
             }
             is SkipEngine.SkipDirective.ManualPrompt -> {
-                if (lastPromptSegmentId != directive.segment.id) {
+                val coveredByUndone = activeUndoneSegments.any { it.id == directive.segment.id }
+                if (!coveredByUndone && lastPromptSegmentId != directive.segment.id) {
                     lastPromptSegmentId = directive.segment.id
                     mainHandler.post {
+                        if (generation != activeGeneration.get()) return@post
                         obtainOverlayToast()?.showManualPrompt(
                             segment = directive.segment,
                             onSkip = {
+                                if (generation != activeGeneration.get()) return@showManualPrompt
                                 val target = SkipEngine.clampSeekTarget(directive.segment.end, durSec)
-                                invokeSeekTo(target)
-                                appContextRef?.get()?.let {
-                                    SettingsRepository.recordSkippedDuration(it, (target - timeSec).coerceAtLeast(0.0))
+                                synchronized(skipStateLock) {
+                                    skipState = SkipEngine.markSegmentsReskipped(skipState, listOf(directive.segment))
                                 }
+                                if (invokeSeekTo(target)) {
+                                    appContextRef?.get()?.let {
+                                        SettingsRepository.recordSkippedDuration(it, (target - timeSec).coerceAtLeast(0.0))
+                                    }
+                                }
+                                scheduleNextPoll()
                             },
                             onDismiss = {
-                                skipState = SkipEngine.markSegmentsUndone(skipState, listOf(directive.segment), currentSegments)
+                                if (generation != activeGeneration.get()) return@showManualPrompt
+                                synchronized(skipStateLock) {
+                                    skipState = SkipEngine.markSegmentsUndone(
+                                        skipState,
+                                        listOf(directive.segment),
+                                        currentSegments,
+                                    )
+                                }
                             },
                         )
                     }
                 }
             }
             SkipEngine.SkipDirective.None -> {
+                val undoneSegs = activeUndoneSegments
+                if (undoneSegs.isNotEmpty()) {
+                    val hasPendingUndo = synchronized(skipStateLock) {
+                        undoneSegs.any { skipState.visits[it.id]?.pendingUndoEntry == true }
+                    }
+                    val minStart = undoneSegs.minOf { it.start }
+                    val maxEnd = undoneSegs.maxOf { it.end }
+                    if (!hasPendingUndo && (timeSec < minStart - 0.5 || timeSec >= maxEnd)) {
+                        activeUndoneSegments = emptyList()
+                        lastPromptSegmentId = null
+                        mainHandler.post {
+                            val activity = currentActivityRef?.get() ?: return@post
+                            val decor = activity.window?.decorView as? ViewGroup ?: return@post
+                            val toast = decor.findViewWithTag<SponsorOverlayToast>(TOAST_TAG)
+                            if (toast != null && toast.getCurrentNoticeKind() == SponsorOverlayToast.NoticeKind.UNDONE) {
+                                toast.hide()
+                            }
+                        }
+                    }
+                }
+
                 val promptId = lastPromptSegmentId
-                if (promptId != null) {
+                if (promptId != null && activeUndoneSegments.isEmpty()) {
                     val seg = segments.firstOrNull { it.id == promptId }
                     if (seg == null || timeSec < seg.start - 0.5 || timeSec >= seg.end) {
                         lastPromptSegmentId = null
