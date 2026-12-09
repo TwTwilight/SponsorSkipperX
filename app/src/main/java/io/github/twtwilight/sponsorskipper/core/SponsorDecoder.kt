@@ -26,6 +26,14 @@ object SponsorDecoder {
     const val SPONSOR_V2_HZ = 4
     const val SPONSOR_V2_STEP_SEC = 0.25
 
+    // Dual-Gate moving-average plateau rescue + short-segment strictness guard (sponsor @ high-res)
+    const val SPONSOR_PLAT_VIDEO_GATE = 0.96
+    const val SPONSOR_PLAT_FRAME_RATIO = 0.82
+    const val SPONSOR_PLAT_MEAN_RATIO = 0.96
+    const val SPONSOR_PLAT_MIN_DUR_SEC = 20.0
+    const val SPONSOR_SHORT_STRICT_MAX_DUR_SEC = 15.0
+    const val SPONSOR_SHORT_STRICT_VIDEO_GATE = 0.97
+
     data class Pooled1HzResult(
         val feats1Hz: FloatArray,
         val numSeconds: Int,
@@ -425,6 +433,79 @@ object SponsorDecoder {
                 }
             }
 
+            // 1b. O(T) moving-average relative sustained-plateau rescue gate (sponsor @ high-res)
+            val platEnabled = cat == SegmentCategory.SPONSOR &&
+                isHighRes &&
+                (vidProb == null || vidProb >= SPONSOR_PLAT_VIDEO_GATE)
+            if (platEnabled) {
+                val effPlatFrame = hiTh * SPONSOR_PLAT_FRAME_RATIO
+                val effPlatMean = hiTh * SPONSOR_PLAT_MEAN_RATIO
+                if (effPlatMean < hiTh) {
+                    val w = max(1, round(SPONSOR_PLAT_MIN_DUR_SEC / stepSec).toInt())
+                    val platSpans = ArrayList<IntArray>()
+                    if (tLen >= w) {
+                        val cs = DoubleArray(tLen + 1)
+                        val bad = if (effPlatFrame > 0.0) IntArray(tLen + 1) else null
+                        for (t in 0 until tLen) {
+                            val v = smooth[t].toDouble()
+                            cs[t + 1] = cs[t] + v
+                            if (bad != null) {
+                                bad[t + 1] = bad[t] + if (v < effPlatFrame) 1 else 0
+                            }
+                        }
+                        val winSpans = ArrayList<IntArray>()
+                        val wDouble = w.toDouble()
+                        for (rsI in 0..(tLen - w)) {
+                            val winMean = (cs[rsI + w] - cs[rsI]) / wDouble
+                            if (winMean >= effPlatMean && (bad == null || bad[rsI + w] - bad[rsI] == 0)) {
+                                val reI = rsI + w - 1
+                                if (winSpans.isNotEmpty() && rsI <= winSpans.last()[1] + 1) {
+                                    winSpans.last()[1] = reI
+                                } else {
+                                    winSpans.add(intArrayOf(rsI, reI))
+                                }
+                            }
+                        }
+                        if (winSpans.isNotEmpty()) {
+                            val refTh = if (effPlatFrame > 0.0) effPlatFrame else effPlatMean
+                            for (ws in winSpans) {
+                                val rsI = ws[0]
+                                val reI = ws[1]
+                                var spanMax = smooth[rsI].toDouble()
+                                for (k in rsI + 1..reI) {
+                                    val v = smooth[k].toDouble()
+                                    if (v > spanMax) spanMax = v
+                                }
+                                val isRescuedOnly = spanMax < hiTh
+                                val expLoS = if (isRescuedOnly) refTh * loRatioStart else min(loThStart, refTh)
+                                val expLoE = if (isRescuedOnly) refTh * loRatioEnd else min(loThEnd, refTh)
+                                var s = rsI
+                                while (s > 0 && smooth[s - 1].toDouble() >= expLoS) s--
+                                var e = reI
+                                while (e + 1 < tLen && smooth[e + 1].toDouble() >= expLoE) e++
+                                platSpans.add(intArrayOf(s, e))
+                            }
+                        }
+                    }
+                    if (platSpans.isNotEmpty()) {
+                        val combined = ArrayList<IntArray>(rawSpans.size + platSpans.size)
+                        combined.addAll(rawSpans)
+                        combined.addAll(platSpans)
+                        combined.sortWith(compareBy<IntArray> { it[0] }.thenBy { it[1] })
+                        rawSpans.clear()
+                        for (sp in combined) {
+                            if (rawSpans.isNotEmpty() && sp[0] <= rawSpans.last()[1] + 1) {
+                                rawSpans.last()[1] = max(rawSpans.last()[1], sp[1])
+                            } else {
+                                rawSpans.add(intArrayOf(sp[0], sp[1]))
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (rawSpans.isEmpty()) continue
+
             // 2. Split accidentally merged adjacent segments via strong interior end+start boundary pairs
             val splitSpans = ArrayList<IntArray>()
             val minSteps = max(2, round(minDur / stepSec).toInt())
@@ -640,7 +721,17 @@ object SponsorDecoder {
                 if (totalDuration > 0.0 && endSec > totalDuration) {
                     endSec = totalDuration
                 }
-                if (endSec - startSec < minDur) continue
+                val segDur = endSec - startSec
+                if (segDur < minDur) continue
+                if (
+                    cat == SegmentCategory.SPONSOR &&
+                    isHighRes &&
+                    segDur < SPONSOR_SHORT_STRICT_MAX_DUR_SEC &&
+                    vidProb != null &&
+                    vidProb < SPONSOR_SHORT_STRICT_VIDEO_GATE
+                ) {
+                    continue
+                }
 
                 val sliceS = max(0, floor((startSec - offsetSec) / stepSec).toInt())
                 val sliceE = min(tLen, max(sliceS + 1, ceil((endSec - offsetSec) / stepSec).toInt()))

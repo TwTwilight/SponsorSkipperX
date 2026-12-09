@@ -174,4 +174,100 @@ class SponsorDecoderTest {
         SponsorDecoder.accumulateEncoderOutputToGrid(enc, 50, 2, 10.0, 10.0, 11.0, acc, cnt, 4, 0.25, 40)
         assertArrayEquals(floatArrayOf(4f, 4f, 4f, 5f), cnt, 1e-6f)
     }
+
+    @Test
+    fun rescuesSustainedSponsorPlateauWithRelativeDualGate() {
+        val tLen = 320 // 80s at 4Hz
+        val fp = FloatArray(tLen * 5)
+        // 24s sustained plateau [20s..44s) at 0.83 (< hiTh=0.85, >= 0.85*0.96=0.816)
+        for (t in 80 until 176) fp[t * 5 + 0] = 0.83f
+        // Shoulders within rescued-only hysteresis expansion
+        for (t in 76 until 80) fp[t * 5 + 0] = 0.60f
+        for (t in 176 until 180) fp[t * 5 + 0] = 0.50f
+
+        // Rescued when videoProb >= 0.96
+        val rescued = SponsorDecoder.decodeSegmentsFromProbs(
+            SponsorDecoder.DecodeSegmentsOptions(
+                frameProbs = fp,
+                numSteps = tLen,
+                videoProbs = floatArrayOf(0.98f, 0f, 0f, 0f, 0f),
+                stepSec = 0.25,
+                totalDuration = 80.0,
+                sponsorThreshold = 0.85,
+                otherThreshold = 0.65,
+            )
+        )
+        assertEquals(1, rescued.size)
+        assertEquals(SegmentCategory.SPONSOR, rescued[0].category)
+        assertEquals(19.0, rescued[0].start, 0.26)
+        assertEquals(45.0, rescued[0].end, 0.26)
+
+        // Not rescued when videoProb < 0.96
+        val blocked = SponsorDecoder.decodeSegmentsFromProbs(
+            SponsorDecoder.DecodeSegmentsOptions(
+                frameProbs = fp,
+                numSteps = tLen,
+                videoProbs = floatArrayOf(0.92f, 0f, 0f, 0f, 0f),
+                stepSec = 0.25,
+                totalDuration = 80.0,
+                sponsorThreshold = 0.85,
+                otherThreshold = 0.65,
+            )
+        )
+        assertEquals(0, blocked.size)
+
+        // Dip below effPlatFrame (0.85 * 0.82 = 0.697) splits plateau so no 20s window qualifies
+        val fpDipped = fp.copyOf()
+        for (t in 126 until 130) fpDipped[t * 5 + 0] = 0.40f
+        val dipped = SponsorDecoder.decodeSegmentsFromProbs(
+            SponsorDecoder.DecodeSegmentsOptions(
+                frameProbs = fpDipped,
+                numSteps = tLen,
+                videoProbs = floatArrayOf(0.98f, 0f, 0f, 0f, 0f),
+                stepSec = 0.25,
+                totalDuration = 80.0,
+                sponsorThreshold = 0.85,
+                otherThreshold = 0.65,
+            )
+        )
+        assertEquals(0, dipped.size)
+    }
+
+    @Test
+    fun enforcesShortSegmentStrictnessGuardForSponsor() {
+        val tLen = 240 // 60s at 4Hz
+        val fp = FloatArray(tLen * 5)
+        // 10s spike [20s..30s) at 0.92 (< 15s)
+        for (t in 80 until 120) fp[t * 5 + 0] = 0.92f
+
+        // Rejected when videoProb = 0.92 < 0.97
+        val rejected = SponsorDecoder.decodeSegmentsFromProbs(
+            SponsorDecoder.DecodeSegmentsOptions(
+                frameProbs = fp,
+                numSteps = tLen,
+                videoProbs = floatArrayOf(0.92f, 0f, 0f, 0f, 0f),
+                stepSec = 0.25,
+                totalDuration = 60.0,
+                sponsorThreshold = 0.85,
+                otherThreshold = 0.65,
+            )
+        )
+        assertEquals(0, rejected.size)
+
+        // Accepted when videoProb = 0.98 >= 0.97
+        val accepted = SponsorDecoder.decodeSegmentsFromProbs(
+            SponsorDecoder.DecodeSegmentsOptions(
+                frameProbs = fp,
+                numSteps = tLen,
+                videoProbs = floatArrayOf(0.98f, 0f, 0f, 0f, 0f),
+                stepSec = 0.25,
+                totalDuration = 60.0,
+                sponsorThreshold = 0.85,
+                otherThreshold = 0.65,
+            )
+        )
+        assertEquals(1, accepted.size)
+        assertEquals(20.0, accepted[0].start, 0.26)
+        assertEquals(30.0, accepted[0].end, 0.26)
+    }
 }
