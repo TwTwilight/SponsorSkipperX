@@ -281,7 +281,7 @@ object ModelLocator {
             bestReport.optDouble("sponsor_pr_auc")
         } else null
         MetaSummary(
-            modelVersion = obj.optString("model_version", "v1.4"),
+            modelVersion = obj.optString("model_version", "v1.5"),
             arch = obj.optString("arch", "v2"),
             hz = obj.optDouble("hz", 4.0),
             stepSec = obj.optDouble("step_sec", 0.25),
